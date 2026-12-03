@@ -1,0 +1,24 @@
+[Unit]
+Description=LM Studio LAN AI Swarm Node Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lm-swarm
+Group=lm-swarm
+WorkingDirectory=/var/lib/lm-swarm
+# Identity and SQLite state live under the service user's data directory
+# (~/.config/lm-swarm, ~/.local/share/lm-swarm); --data-dir is not honoured by the daemon.
+ExecStart=/opt/lm-swarm/lm-swarm --config /etc/lm-swarm/lm-swarm.toml
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+TimeoutStopSec=10
+
+# Ports 8080/9100/9101 are unprivileged; the daemon needs no capabilities.
+CapabilityBoundingSet=
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

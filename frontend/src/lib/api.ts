@@ -1,0 +1,524 @@
+// Gateway API client.
+//
+// Requests are same-origin by default, so the Vite proxy (dev and preview)
+// routes them to the daemon. Set VITE_API_BASE to point somewhere else.
+// The API key is kept in localStorage and sent as a bearer token.
+
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const KEY_STORAGE = "lm-swarm.api-key";
+const ADMIN_STORAGE = "lm-swarm.admin-key";
+
+export function getApiKey(): string {
+  return localStorage.getItem(KEY_STORAGE) ?? "";
+}
+
+export function setApiKey(key: string) {
+  if (key) localStorage.setItem(KEY_STORAGE, key);
+  else localStorage.removeItem(KEY_STORAGE);
+}
+
+export function getAdminKey(): string {
+  return localStorage.getItem(ADMIN_STORAGE) ?? "";
+}
+
+export function setAdminKey(key: string) {
+  if (key) localStorage.setItem(ADMIN_STORAGE, key);
+  else localStorage.removeItem(ADMIN_STORAGE);
+}
+
+/** URL clients should use as their OpenAI `base_url`. */
+export function endpointUrl(): string {
+  return `${API_BASE || location.origin}/v1`;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type AuthKind = "gateway" | "admin" | "none";
+
+function withAuth(kind: AuthKind, headers: Record<string, string>): Record<string, string> {
+  const key = kind === "admin" ? getAdminKey() : kind === "gateway" ? getApiKey() : "";
+  return key ? { ...headers, Authorization: `Bearer ${key}` } : headers;
+}
+
+async function request(path: string, init: RequestInit = {}, auth: AuthKind = "gateway"): Promise<Response> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: withAuth(auth, { ...(init.headers as Record<string, string> | undefined) }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let message = text;
+    try {
+      message = JSON.parse(text)?.error?.message ?? text;
+    } catch {
+      // plain-text error body
+    }
+    throw new ApiError(res.status, message || `HTTP ${res.status}`);
+  }
+  return res;
+}
+
+export interface ThermalGpu {
+  index: number;
+  name?: string | null;
+  temperature_c: number | null;
+  fan_speed_percent: number | null;
+  utilization_percent?: number | null;
+  vram_total_bytes?: number | null;
+  vram_used_bytes?: number | null;
+}
+
+export interface Thermal {
+  cpu_temperature_c: number | null;
+  cpu_fan_rpm: number | null;
+  gpus: ThermalGpu[];
+}
+
+export interface Health {
+  status: string;
+  service: string;
+  node_id: string;
+  thermal?: Thermal;
+}
+
+export interface TelemetrySample {
+  node_id?: string;
+  hardware?: {
+    cpu_temperature_c?: number | null;
+    cpu_fan_rpm?: number | null;
+    gpus?: {
+      index?: number;
+      name?: string | null;
+      temperature_c?: number | null;
+      fan_speed_percent?: number | null;
+      utilization_percent?: number | null;
+      vram_total_bytes?: number | null;
+      vram_used_bytes?: number | null;
+    }[];
+  };
+  link?: { class?: string } | null;
+}
+
+export async function health(): Promise<Health> {
+  return (await request("/health", {}, "none")).json();
+}
+
+export interface ModelInfo {
+  id: string;
+  loaded: boolean;
+  local: boolean;
+  node: string;
+}
+
+export async function listModels(): Promise<ModelInfo[]> {
+  const body = await (await request("/v1/models")).json();
+  return (body.data ?? []) as ModelInfo[];
+}
+
+export interface NodeInfo {
+  node_id: string;
+  name: string;
+  address: string;
+  api_port: number;
+  trust: string;
+  online: boolean;
+  healthy: boolean;
+  vram_total_bytes: number | null;
+  vram_used_bytes: number | null;
+  link_class: string | null;
+  pending_address: string | null;
+  pending_api_port: number | null;
+}
+
+/** Needs the admin API key; fails with 401 otherwise. */
+export async function listNodes(): Promise<NodeInfo[]> {
+  const body = await (await request("/api/nodes", {}, "admin")).json();
+  return (body.nodes ?? []) as NodeInfo[];
+}
+
+export async function setTrust(
+  nodeId: string,
+  trust: "trusted" | "revoked",
+  acceptMove = false,
+): Promise<void> {
+  await request(
+    `/api/nodes/${nodeId}/trust`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trust, accept_move: acceptMove }),
+    },
+    "admin",
+  );
+}
+
+export async function assignRole(role: string, model: string): Promise<void> {
+  await request(
+    "/api/roles",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role, model }),
+    },
+    "admin",
+  );
+}
+
+export async function clearRole(role: string): Promise<void> {
+  await request(`/api/roles/${encodeURIComponent(role)}`, { method: "DELETE" }, "admin");
+}
+
+export interface HardwareWeights {
+  free_vram: number;
+  model_fits: number;
+  gpu_utilization: number;
+  cpu_utilization: number;
+  gpu_temperature: number;
+}
+
+export interface SchedulingProfileInfo {
+  id: string;
+  label: string;
+  summary: string;
+  hardware: HardwareWeights;
+}
+
+export interface SchedulingView {
+  active: string;
+  profiles: SchedulingProfileInfo[];
+}
+
+export async function getScheduling(): Promise<SchedulingView> {
+  return (await request("/api/scheduling", {}, "admin")).json();
+}
+
+export async function setSchedulingProfile(profile: string): Promise<void> {
+  await request(
+    "/api/scheduling",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile }),
+    },
+    "admin",
+  );
+}
+
+export function telemetryUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
+  return `${proto}//${host}/telemetry`;
+}
+
+export interface ChatMessage {
+  role: string;
+  content: string;
+  images?: string[];
+}
+
+export interface ChatRequest {
+  model: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  max_tokens?: number;
+}
+
+export interface AgentRequest {
+  model: string;
+  messages: ChatMessage[];
+  protocol?: "auto" | "native" | "assisted";
+  backend?: "swarm" | "ollama" | "openai";
+  workspace?: string;
+  temperature?: number;
+  max_tokens?: number;
+}
+
+export interface AgentEvent {
+  type: string;
+  delta?: string;
+  index?: number;
+  id?: string;
+  name?: string;
+  arguments?: unknown;
+  arguments_delta?: string;
+  status?: string;
+  ok?: boolean;
+  output?: string;
+  preview?: string;
+  message?: string;
+  content?: string;
+  protocol?: string;
+  backend?: string;
+  model?: string;
+}
+
+/** Stream an agent run. Events are the daemon's tool-loop SSE records. */
+export async function agentCompletion(
+  req: AgentRequest,
+  onEvent: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request("/v1/agent/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...req, stream: true }),
+    signal,
+  });
+  if (!res.body) throw new ApiError(res.status, "no response body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      onEvent(JSON.parse(match[1]) as AgentEvent);
+    } catch {
+      // ignore a partial event
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(handle);
+  }
+  buffer += decoder.decode();
+  if (buffer) handle(buffer);
+}
+
+export type RunMode = "automatic" | "direct" | "swarm" | "consensus" | "resource-saver";
+
+export interface OrchestratorStatus {
+  enabled: boolean;
+  mode: string;
+  active_workflows: number;
+  current_task: string | null;
+  agents: string[];
+  consensus: string | null;
+  circuit_breakers: { key: string; state: string; reason?: string | null }[];
+  gpus: {
+    index: number;
+    name?: string | null;
+    vram_total?: number | null;
+    vram_used?: number | null;
+    utilization?: number | null;
+    temperature_c?: number | null;
+    hot?: boolean;
+  }[];
+  memory?: {
+    ram_total?: number | null;
+    ram_available?: number | null;
+    ram_reserve?: number | null;
+    pressure?: boolean;
+    source?: string;
+    lm_studio_gpu_offload?: boolean;
+    note?: string;
+  };
+}
+
+export interface ToolEvidenceView {
+  agent: string;
+  id: string;
+  name: string;
+  status: string;
+  ok: boolean;
+  output: string;
+  artifact_path?: string | null;
+  verified: boolean;
+  preview?: string | null;
+}
+
+export interface WorkflowView {
+  id: string;
+  status: string;
+  final_text: string;
+  error: string | null;
+  consensus: { verdict: string; summary: string; security_veto: boolean; escalation: boolean; automatic: boolean } | null;
+  nodes: {
+    id: string;
+    role: string;
+    state: string;
+    model: string | null;
+    gpu_index: number | null;
+    placement: string;
+    verdict: string | null;
+    error: string | null;
+    tools?: ToolEvidenceView[];
+  }[];
+}
+
+export async function orchestratorStatus(): Promise<OrchestratorStatus> {
+  return (await request("/orchestrator/status")).json();
+}
+
+export async function submitTask(
+  body: { id: string; prompt: string; mode: RunMode; model?: string; tools?: boolean },
+  signal?: AbortSignal,
+): Promise<WorkflowView> {
+  return (
+    await request("/orchestrator/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    })
+  ).json();
+}
+
+export async function workspacePng(name: string): Promise<string> {
+  const res = await request(`/v1/workspace/${encodeURIComponent(name)}`);
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function cancelTask(id: string): Promise<void> {
+  await request(`/orchestrator/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+}
+
+export async function listOllamaModels(): Promise<string[]> {
+  const body = await (await request("/v1/ollama/models")).json();
+  const models = (body.models ?? []) as { name?: string }[];
+  return models.map((model) => model.name).filter((name): name is string => Boolean(name));
+}
+
+/** Integrated IDE filesystem API (admin key). All paths are relative to the IDE workspace. */
+export interface FsEntry {
+  name: string;
+  type: "dir" | "file" | "symlink";
+  size: number;
+  modified: string | null;
+}
+
+export async function fsList(path: string): Promise<{ path: string; entries: FsEntry[] }> {
+  const body = await (await request(`/api/fs/list?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body as { path: string; entries: FsEntry[] };
+}
+
+export async function fsStat(path: string): Promise<{
+  path: string;
+  exists: boolean;
+  type: "dir" | "file" | "symlink" | null;
+  size: number;
+  modified: string | null;
+}> {
+  const body = await (await request(`/api/fs/stat?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body;
+}
+
+export async function fsRead(path: string): Promise<{
+  path: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+}> {
+  const body = await (await request(`/api/fs/read?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body;
+}
+
+export async function fsWrite(path: string, content: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/write?path=${encodeURIComponent(path)}`,
+      { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content }) },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+export async function fsMkdir(path: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/mkdir?path=${encodeURIComponent(path)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" } },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+export async function fsDelete(path: string, recursive = false): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/delete?path=${encodeURIComponent(path)}&recursive=${recursive}`,
+      { method: "DELETE" },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+/** URL for the integrated terminal WebSocket. The client sends the admin key as the first frame. */
+export function terminalUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
+  return `${proto}//${host}/api/terminal`;
+}
+/**
+ * Stream a chat completion, calling `onChunk` with each piece of assistant
+ * text. SSE lines are buffered across chunk boundaries, so a token split
+ * between two network reads is not lost.
+ */
+export async function chatCompletion(
+  req: ChatRequest,
+  onChunk: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...req, stream: true }),
+    signal,
+  });
+  if (!res.body) throw new ApiError(res.status, "no response body");
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      const content = JSON.parse(match[1])?.choices?.[0]?.delta?.content;
+      if (content) onChunk(content);
+    } catch {
+      // ignore malformed events
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(handle);
+  }
+  buffer += decoder.decode();
+  if (buffer) handle(buffer);
+}
+
+export function formatGb(bytes: number | null | undefined): string {
+  if (bytes == null || Number.isNaN(bytes)) return "—";
+  const hundredths = Math.ceil((bytes * 100) / 1024 ** 3);
+  return `${(hundredths / 100).toFixed(2)}gb`;
+}
+
+export function formatTemp(celsius: number | null | undefined): string {
+  if (celsius == null || Number.isNaN(celsius)) return "—";
+  return `${Math.round(celsius)}°`;
+}
+
+export function formatFan(rpm: number | null | undefined, percent: number | null | undefined): string {
+  if (rpm != null && !Number.isNaN(rpm)) return `${Math.round(rpm)} rpm`;
+  if (percent != null && !Number.isNaN(percent)) return `${Math.round(percent)}%`;
+  return "—";
+}
+
