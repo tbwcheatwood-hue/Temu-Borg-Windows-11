@@ -22,6 +22,9 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
   const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const acceptedRef = useRef(false);
+  const queueRef = useRef<string[]>([]);
+  const pendingSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const onSetSizeRef = useRef(onSetSize);
   onSetSizeRef.current = onSetSize;
 
@@ -52,12 +55,17 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
 
     const dataDisposable = term.onData((data: string) => {
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+      if (!acceptedRef.current || !ws || ws.readyState !== WebSocket.OPEN) {
+        queueRef.current.push(data);
+        return;
+      }
+      ws.send(JSON.stringify({ type: "input", text: data }));
     });
 
     const resizeDisposable = term.onResize(({ cols, rows }) => {
+      pendingSizeRef.current = { cols, rows };
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (acceptedRef.current && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "resize", cols, rows }));
       }
       onSetSizeRef.current(session.id, cols, rows);
@@ -93,6 +101,7 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
 
     let cancelled = false;
     setConnState("connecting");
+    acceptedRef.current = false;
 
     const ws = new WebSocket(terminalUrl());
     wsRef.current = ws;
@@ -101,8 +110,12 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
       if (cancelled) return;
       const key = getAdminKey();
       if (key) ws.send(JSON.stringify({ api_key: key }));
-      // Sync current terminal dimensions once the socket opens.
-      ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      acceptedRef.current = true;
+      for (const text of queueRef.current.splice(0, queueRef.current.length)) {
+        ws.send(JSON.stringify({ type: "input", text }));
+      }
+      const size = pendingSizeRef.current ?? { cols: term.cols, rows: term.rows };
+      ws.send(JSON.stringify({ type: "resize", cols: size.cols, rows: size.rows }));
     };
     ws.onmessage = (event) => {
       if (cancelled) return;
@@ -125,12 +138,14 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
       if (!cancelled) setConnState("disconnected");
     };
     ws.onclose = () => {
+      acceptedRef.current = false;
       if (wsRef.current === ws) wsRef.current = null;
       if (!cancelled) setConnState("disconnected");
     };
 
     return () => {
       cancelled = true;
+      acceptedRef.current = false;
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };

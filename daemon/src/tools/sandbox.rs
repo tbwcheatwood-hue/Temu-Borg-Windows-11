@@ -8,6 +8,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Clone, Debug)]
 pub struct SandboxPolicy {
@@ -85,7 +86,19 @@ pub fn read_file(root: &Path, user_path: &str, max_output: usize) -> Result<Stri
     if !path.is_file() {
         return Err(format!("{} is not a file", display_rel(root, &path)));
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let limit = max_output.saturating_add(1);
+    while bytes.len() < limit {
+        let room = (limit - bytes.len()).min(chunk.len());
+        match std::io::Read::read(&mut file, &mut chunk[..room]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     if bytes.len() > max_output {
         let text = String::from_utf8_lossy(&bytes[..max_output]);
         return Ok(format!("{text}\n[truncated at {max_output} bytes]"));
@@ -235,35 +248,39 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
-    let collected = tokio::time::timeout(policy.command_timeout, cmd.output()).await;
-    let output = match collected {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("failed to start command: {e}")),
+    let started = cmd.spawn().map_err(|e| format!("failed to start command: {e}"));
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => return Err(e),
+    };
+    let collect = async {
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let (bytes, truncated) = drain_capped(&mut stdout, &mut stderr, policy.max_output).await;
+        if truncated {
+            let _ = child.kill().await;
+        }
+        let status = child.wait().await.map_err(|e| format!("waiting for command: {e}"))?;
+        Ok::<_, String>((status, bytes, truncated))
+    };
+    let (status, bytes, truncated) = match tokio::time::timeout(policy.command_timeout, collect).await {
+        Ok(Ok(collected)) => collected,
+        Ok(Err(e)) => return Err(e),
         Err(_) => return Err(format!("command timed out after {}s", policy.command_timeout.as_secs())),
     };
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&output.stdout));
-    if !output.stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-    }
-    let truncated = if text.len() > policy.max_output {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.len() > policy.max_output {
         let mut end = policy.max_output;
         while !text.is_char_boundary(end) && end > 0 {
             end -= 1;
         }
         text.truncate(end);
-        true
-    } else {
-        false
-    };
-    let code = output.status.code().unwrap_or(-1);
+    }
+    let code = status.code().unwrap_or(-1);
     if truncated {
         text.push_str("\n[truncated]");
     }
-    if output.status.success() {
+    if status.success() {
         if text.is_empty() {
             Ok(format!("exit {code}"))
         } else {
@@ -272,6 +289,62 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     } else {
         Err(format!("exit {code}\n{text}"))
     }
+}
+
+/// Read stdout and stderr together until both close or `max` bytes have arrived.
+///
+/// A stream that stays open without data must not hold the other stream open
+/// until the command timeout. Hitting the cap returns immediately so the
+/// caller can kill the child.
+async fn drain_capped(
+    stdout: &mut Option<tokio::process::ChildStdout>,
+    stderr: &mut Option<tokio::process::ChildStderr>,
+    max: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut out_done = stdout.is_none() || max == 0;
+    let mut err_done = stderr.is_none() || max == 0;
+    while !out_done || !err_done {
+        if out.len().saturating_add(err.len()) >= max {
+            return (combine_capped(&out, &err, max), true);
+        }
+        tokio::select! {
+            biased;
+            result = read_ready(stdout, &mut out_buf), if !out_done => {
+                match result {
+                    Ok(0) | Err(_) => out_done = true,
+                    Ok(n) => out.extend_from_slice(&out_buf[..n]),
+                }
+            }
+            result = read_ready(stderr, &mut err_buf), if !err_done => {
+                match result {
+                    Ok(0) | Err(_) => err_done = true,
+                    Ok(n) => err.extend_from_slice(&err_buf[..n]),
+                }
+            }
+        }
+    }
+    let truncated = out.len().saturating_add(err.len()) > max;
+    (combine_capped(&out, &err, max), truncated)
+}
+
+async fn read_ready(pipe: &mut Option<impl AsyncRead + Unpin>, buf: &mut [u8]) -> std::io::Result<usize> {
+    match pipe.as_mut() {
+        Some(pipe) => pipe.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn combine_capped(stdout: &[u8], stderr: &[u8], max: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let room = max.min(stdout.len());
+    bytes.extend_from_slice(&stdout[..room]);
+    let room = max.saturating_sub(bytes.len());
+    bytes.extend_from_slice(&stderr[..room.min(stderr.len())]);
+    bytes
 }
 
 fn which_bwrap() -> bool {
@@ -313,36 +386,159 @@ fn program_on_path(name: &str) -> Option<String> {
 
 const BWRAP_LEAD: &[&str] = &["--die-with-parent", "--unshare-pid", "--proc", "/proc"];
 
-fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
-    let bwrap = if Path::new("/usr/bin/bwrap").exists() {
-        "/usr/bin/bwrap"
+fn bwrap_program() -> String {
+    if Path::new("/usr/bin/bwrap").exists() {
+        "/usr/bin/bwrap".to_string()
     } else {
-        "/bin/bwrap"
-    };
-    let mut cmd = tokio::process::Command::new(bwrap);
-    for flag in BWRAP_LEAD {
-        cmd.arg(flag);
+        "/bin/bwrap".to_string()
     }
+}
+
+/// Bubblewrap argv up to, but not including, the `--` command.
+///
+/// `clear_env` inserts `--clearenv` before the `--setenv` pairs so the
+/// sandboxed process does not inherit the daemon environment.
+fn bwrap_arguments(root: &Path, clear_env: bool) -> Vec<String> {
+    let mut args: Vec<String> = BWRAP_LEAD.iter().map(|flag| (*flag).to_string()).collect();
     for path in ["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt", "/nix"] {
         if Path::new(path).exists() {
-            cmd.arg("--ro-bind").arg(path).arg(path);
+            args.push("--ro-bind".into());
+            args.push(path.into());
+            args.push(path.into());
         }
     }
-    cmd.arg("--tmpfs").arg("/tmp");
-    mount_host_resolver(&mut cmd);
-    cmd.arg("--bind").arg(root).arg("/work");
-    cmd.arg("--chdir").arg("/work");
-    cmd.arg("--setenv").arg("HOME").arg("/work");
-    cmd.arg("--setenv").arg("PATH").arg("/usr/local/bin:/usr/bin:/bin");
-    cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
-    cmd.arg("--setenv").arg("LC_ALL").arg("C.UTF-8");
-    cmd.arg("--setenv").arg("TMPDIR").arg("/work/.tmp");
-    cmd.arg("--setenv").arg("PYTHONUNBUFFERED").arg("1");
-    cmd.arg("--setenv").arg("PIP_DISABLE_PIP_VERSION_CHECK").arg("1");
+    args.push("--tmpfs".into());
+    args.push("/tmp".into());
+    let mut probe = tokio::process::Command::new(bwrap_program());
+    mount_host_resolver(&mut probe);
+    args.extend(probe_args(&probe));
+    args.push("--bind".into());
+    args.push(root.display().to_string());
+    args.push("/work".into());
+    args.push("--chdir".into());
+    args.push("/work".into());
+    if clear_env {
+        args.push("--clearenv".into());
+    }
+    for (key, value) in [
+        ("HOME", "/work"),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("TMPDIR", "/work/.tmp"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        ("TERM", "xterm-256color"),
+    ] {
+        args.push("--setenv".into());
+        args.push(key.into());
+        args.push(value.into());
+    }
+    args
+}
+
+fn probe_args(cmd: &tokio::process::Command) -> Vec<String> {
+    let std_cmd = cmd.as_std();
+    std_cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
+fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
+    let mut cmd = tokio::process::Command::new(bwrap_program());
+    cmd.args(bwrap_arguments(root, false));
     // Non-login shell: `bash -l` runs host profile scripts that expect sockets
     // outside the sandbox and bury the command's own output.
     cmd.arg("--").arg(bash()).arg("-c").arg(command);
     Ok(cmd)
+}
+
+/// Program and arguments for an interactive IDE shell.
+///
+/// The host shell stays off unless `allow_host_shell` is set. Bubblewrap, when
+/// used, sees only the workspace as writable and starts from a cleared environment.
+#[derive(Debug)]
+pub struct InteractiveShell {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Applied after `env_clear`. Empty when bubblewrap carries `--setenv` itself.
+    pub env: Vec<(String, String)>,
+}
+
+pub fn prepare_interactive_shell(policy: &SandboxPolicy) -> Result<InteractiveShell, String> {
+    let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
+    let tmp = root.join(".tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        let sandboxed = policy.bwrap && which_bwrap();
+        if !sandboxed && !policy.allow_host_shell {
+            return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
+        }
+        if sandboxed {
+            let mut args = bwrap_arguments(&root, true);
+            args.push("--".into());
+            args.push(bash());
+            return Ok(InteractiveShell { program: bwrap_program(), args, env: Vec::new() });
+        }
+        Ok(InteractiveShell {
+            program: bash(),
+            args: Vec::new(),
+            env: vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+                ("TMPDIR".into(), tmp.display().to_string()),
+            ],
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        if !policy.allow_host_shell {
+            return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
+        }
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys32 = format!(r"{system_root}\System32");
+        let ps = format!(r"{sys32}\WindowsPowerShell\v1.0\powershell.exe");
+        let (program, args) = if Path::new(&ps).is_file() {
+            (
+                ps,
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NoExit".to_string(),
+                ],
+            )
+        } else if let Some(found) = program_on_path("powershell") {
+            (
+                found,
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NoExit".to_string(),
+                ],
+            )
+        } else {
+            (format!(r"{sys32}\cmd.exe"), Vec::new())
+        };
+        let comspec = format!(r"{sys32}\cmd.exe");
+        let path_env = format!(r"{sys32};{system_root};{sys32}\WindowsPowerShell\v1.0");
+        let root_str = root.display().to_string();
+        let tmp_str = tmp.display().to_string();
+        Ok(InteractiveShell {
+            program,
+            args,
+            env: vec![
+                ("SystemRoot".into(), system_root),
+                ("COMSPEC".into(), comspec),
+                ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD;.PS1".into()),
+                ("PATH".into(), path_env),
+                ("HOME".into(), root_str.clone()),
+                ("USERPROFILE".into(), root_str),
+                ("TEMP".into(), tmp_str.clone()),
+                ("TMP".into(), tmp_str),
+                ("TERM".into(), "xterm-256color".into()),
+            ],
+        })
+    }
 }
 
 /// Make `/etc/resolv.conf` resolvable inside the sandbox. On systemd hosts it is
@@ -376,6 +572,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_file_stops_after_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(32 * 1024 * 1024).unwrap();
+        let before = process_rchar();
+        let text = read_file(dir.path(), "big.bin", 64).unwrap();
+        let after = process_rchar();
+        assert!(text.contains("[truncated at 64 bytes]"), "{text}");
+        assert!(text.len() < 200, "kept {} bytes", text.len());
+        assert!(
+            after.saturating_sub(before) < 1_048_576,
+            "read {} bytes from a 32MiB file",
+            after.saturating_sub(before)
+        );
+    }
+
+    fn process_rchar() -> u64 {
+        let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+        text.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
     fn rejects_paths_outside_the_workspace() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("inside.txt"), "ok").unwrap();
@@ -384,6 +606,7 @@ mod tests {
         assert!(resolve(dir.path(), "/etc/passwd").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape() {
         let dir = tempfile::tempdir().unwrap();
@@ -413,5 +636,58 @@ mod tests {
         assert!(!out.contains("Failed to create stream fd"), "{out}");
         assert!(command_allowed("sudo reboot").is_err());
         assert!(!BWRAP_LEAD.windows(2).any(|pair| pair == ["--dev", "/dev"]));
+    }
+
+    #[tokio::test]
+    async fn command_output_stops_at_the_cap_instead_of_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            root: dir.path().to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(20),
+            max_output: 4096,
+            max_write: 1024,
+            bwrap: false,
+            allow_host_shell: true,
+        };
+        let started = std::time::Instant::now();
+        let result = run_command(&policy, "yes").await;
+        assert!(started.elapsed() < Duration::from_secs(5), "elapsed {:?}", started.elapsed());
+        let text = match result {
+            Ok(text) | Err(text) => text,
+        };
+        assert!(text.contains("[truncated]"), "{text}");
+        assert!(text.len() < 20_000, "kept {} bytes", text.len());
+    }
+
+    fn policy(root: &Path, bwrap: bool, allow_host_shell: bool) -> SandboxPolicy {
+        SandboxPolicy {
+            root: root.to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(5),
+            max_output: 1024,
+            max_write: 1024,
+            bwrap,
+            allow_host_shell,
+        }
+    }
+
+    #[test]
+    fn interactive_shell_stays_off_the_host_until_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = prepare_interactive_shell(&policy(dir.path(), false, false)).unwrap_err();
+        assert!(refused.contains("host shell is disabled"), "{refused}");
+        let host = prepare_interactive_shell(&policy(dir.path(), false, true)).unwrap();
+        assert!(host.env.iter().all(|(key, _)| key != "CARGO_MANIFEST_DIR"));
+        assert!(host.env.iter().any(|(key, _)| key == "HOME"));
+        if which_bwrap() {
+            let confined = prepare_interactive_shell(&policy(dir.path(), true, false)).unwrap();
+            assert!(confined.args.iter().any(|arg| arg == "--clearenv"));
+            let root = dir.path().canonicalize().unwrap();
+            assert!(confined.args.windows(3).any(|part| {
+                part[0] == "--bind" && part[1] == root.display().to_string() && part[2] == "/work"
+            }));
+            assert!(!confined.args.iter().any(|arg| arg.contains("CARGO_MANIFEST_DIR")));
+        }
     }
 }

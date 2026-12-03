@@ -173,15 +173,31 @@ impl Orchestrator {
     pub fn observe_gpus(&self, devices: Vec<GpuDevice>) {
         let mut inner = self.inner.lock().expect("orchestrator");
         inner.gpus.observe(devices);
-        let hot = inner.gpus.hot();
-        let indexes: Vec<u32> = inner.gpus.devices().iter().map(|device| device.index).collect();
-        for index in indexes {
-            let key = format!("gpu:{index}");
-            if hot.contains(&index) {
+        let heat = inner.gpus.slot_heat();
+        let multi = heat.iter().map(|(node, _, _)| node.as_str()).collect::<std::collections::HashSet<_>>().len() > 1;
+        for (node, index, hot) in heat {
+            let key = if multi { format!("gpu:{node}:{index}") } else { format!("gpu:{index}") };
+            if hot {
                 inner.breakers.trip(&key, "gpu is above the thermal or power limit");
             } else if inner.breakers.state_of(&key) != BreakerState::Closed {
                 inner.breakers.succeed(&key);
             }
+        }
+    }
+
+    /// Update the per-node network circuit breaker from peer availability state.
+    pub fn observe_peer_network(&self, node_id: &str, unavailable: bool, reason: &str) {
+        let mut inner = self.inner.lock().expect("orchestrator");
+        let key = format!("node:{node_id}");
+        if unavailable {
+            let msg = if reason.is_empty() {
+                "peer network unavailable"
+            } else {
+                reason
+            };
+            inner.breakers.trip(&key, msg);
+        } else if inner.breakers.state_of(&key) != BreakerState::Closed {
+            inner.breakers.succeed(&key);
         }
     }
 
@@ -466,6 +482,7 @@ impl Orchestrator {
                 prefer: choice.gpu,
                 allow_multi: self.cfg.multi_gpu_backend,
                 resident: choice.loaded,
+                node_id: choice.node_id.clone(),
             });
             chosen.push((spec.id.clone(), choice));
         }
@@ -488,6 +505,7 @@ impl Orchestrator {
                 prefer: choice.gpu,
                 allow_multi: false,
                 resident: choice.loaded,
+                node_id: choice.node_id.clone(),
             };
             let assignment = {
                 let mut inner = self.inner.lock().expect("orchestrator");
@@ -522,6 +540,7 @@ impl Orchestrator {
                 prefer: next.gpu,
                 allow_multi: false,
                 resident: next.loaded,
+                node_id: next.node_id.clone(),
             };
             let assignment = {
                 let mut inner = self.inner.lock().expect("orchestrator");
@@ -549,7 +568,10 @@ impl Orchestrator {
 
     async fn run_node(&self, id: &str, node_id: String, mut choice: ModelChoice, assignment: Assignment, specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, max_tokens: u32) {
         let spec = specs.iter().find(|spec| spec.id == node_id).cloned();
-        let Some(spec) = spec else { return };
+        let Some(spec) = spec else {
+            self.release(&assignment);
+            return;
+        };
         let cancel = self.cancel_flag(id);
         if cancel.load(Ordering::SeqCst) {
             self.fail_node(id, &node_id, "cancelled");
@@ -789,11 +811,11 @@ impl Orchestrator {
     fn release(&self, assignment: &Assignment) {
         if let Some(index) = assignment.gpu_index {
             let mut inner = self.inner.lock().expect("orchestrator");
-            inner.gpus.release(index, assignment.reserved_bytes);
+            inner.gpus.release(&assignment.node_id, index, assignment.reserved_bytes);
             inner.gpus.release_ram(assignment.ram_bytes);
             for extra in &assignment.multi_gpu {
                 if *extra != index {
-                    inner.gpus.release(*extra, assignment.reserved_bytes);
+                    inner.gpus.release(&assignment.node_id, *extra, assignment.reserved_bytes);
                 }
             }
         }
@@ -1022,6 +1044,9 @@ mod tests {
                 quant: "q8".into(),
                 tokens_per_sec: Some(20.0),
                 healthy: true,
+                link_quality_score: None,
+                latency_ms: None,
+                network_degraded: false,
             },
             ModelCand {
                 id: "coder-q4".into(),
@@ -1033,6 +1058,9 @@ mod tests {
                 quant: "q4".into(),
                 tokens_per_sec: Some(30.0),
                 healthy: true,
+                link_quality_score: None,
+                latency_ms: None,
+                network_degraded: false,
             },
         ]
     }
@@ -1043,6 +1071,69 @@ mod tests {
         cfg.max_retries = 1;
         cfg.breaker_cooldown_secs = 0;
         Orchestrator::new(cfg, None)
+    }
+
+    #[tokio::test]
+    async fn a_missing_node_spec_releases_the_gpu_reservation() {
+        let mut cfg = OrchestratorConfig::default();
+        cfg.vram_safety_margin_bytes = 512;
+        cfg.kv_bytes_per_token = 2;
+        let orch = Orchestrator::new(cfg, None);
+        orch.observe_gpus(vec![GpuDevice {
+            index: 0,
+            uuid: None,
+            name: "card".into(),
+            vram_total: Some(8_000),
+            vram_used: Some(0),
+            utilization: Some(0.0),
+            temperature_c: Some(40.0),
+            power_watts: None,
+            power_limit_watts: None,
+            node_id: "local".into(),
+        }]);
+        let job = Job {
+            model: "coder".into(),
+            model_bytes: Some(7_000),
+            context_tokens: 10,
+            prefer: None,
+            allow_multi: false,
+            resident: false,
+            node_id: String::new(),
+        };
+        let assignment = {
+            let mut inner = orch.inner.lock().expect("orchestrator");
+            let placed = inner.gpus.allocate(std::slice::from_ref(&job)).expect("the card fits one model");
+            assert!(
+                inner.gpus.allocate(std::slice::from_ref(&job)).is_none(),
+                "the reservation should keep a second copy off the card"
+            );
+            placed.into_iter().next().unwrap()
+        };
+        assert!(assignment.gpu_index.is_some());
+        assert!(assignment.reserved_bytes > 0);
+        orch.run_node(
+            "wf",
+            "missing-node".into(),
+            ModelChoice {
+                id: "coder".into(),
+                node_id: "local".into(),
+                gpu: Some(0),
+                memory: Some(7_000),
+                loaded: false,
+                substituted_from: None,
+            },
+            assignment,
+            &[],
+            &[],
+            &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
+            32,
+        )
+        .await;
+        let mut inner = orch.inner.lock().expect("orchestrator");
+        assert!(
+            inner.gpus.allocate(std::slice::from_ref(&job)).is_some(),
+            "a missing node spec left the GPU reservation held"
+        );
     }
 
     #[tokio::test]

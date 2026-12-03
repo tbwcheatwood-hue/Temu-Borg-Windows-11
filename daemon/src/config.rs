@@ -430,10 +430,67 @@ pub struct DiscoveryConfig {
     /// peer's gateway port (`gateway.bind_addr`), not the UDP beacon port.
     #[serde(default)]
     pub manual_peers: Vec<String>,
+    /// Enable IPv4/IPv6 multicast discovery alongside subnet broadcasts.
+    #[serde(default = "default_true")]
+    pub multicast: bool,
+    /// IPv4 multicast group used when `multicast = true`.
+    #[serde(default = "default_multicast_v4_addr")]
+    pub multicast_v4_addr: String,
+    /// IPv6 link-local multicast group used when `multicast = true` and `ipv6 = true`.
+    #[serde(default = "default_multicast_v6_addr")]
+    pub multicast_v6_addr: String,
+    /// Enable IPv6 discovery and endpoint support.
+    #[serde(default = "default_true")]
+    pub ipv6: bool,
+    /// Optional allow-list of local interface names (empty = all non-virtual LAN interfaces).
+    #[serde(default)]
+    pub allowed_interfaces: Vec<String>,
+    /// Optional allow-list of CIDR subnets (empty = private/link-local/loopback only).
+    #[serde(default)]
+    pub allowed_subnets: Vec<String>,
+    /// Allow non-private/routed IPs when `allowed_subnets` is empty.
+    #[serde(default)]
+    pub allow_non_private: bool,
+    /// Per-source-IP discovery datagram rate limit (0 disables rate limiting).
+    #[serde(default = "default_max_packets_per_sec")]
+    pub max_packets_per_sec_per_ip: u32,
+    /// Interval between active TCP link quality probes on verified endpoints.
+    #[serde(default = "default_link_probe_interval_secs")]
+    pub link_probe_interval_secs: u64,
+    /// Minimum cooldown between non-emergency route switches for a peer.
+    #[serde(default = "default_route_switch_cooldown_secs")]
+    pub route_switch_cooldown_secs: u64,
+    /// Minimum quality score advantage required to switch healthy routes.
+    #[serde(default = "default_route_hysteresis_margin")]
+    pub route_hysteresis_margin: f32,
+    /// Read-only local ARP neighbor awareness for diagnostics.
+    #[serde(default)]
+    pub enable_arp_awareness: bool,
 }
 
 fn default_probe_timeout_ms() -> u64 {
     3_000
+}
+fn default_true() -> bool {
+    true
+}
+fn default_multicast_v4_addr() -> String {
+    "239.255.91.1".to_string()
+}
+fn default_multicast_v6_addr() -> String {
+    "ff02::9101".to_string()
+}
+fn default_max_packets_per_sec() -> u32 {
+    20
+}
+fn default_link_probe_interval_secs() -> u64 {
+    60
+}
+fn default_route_switch_cooldown_secs() -> u64 {
+    15
+}
+fn default_route_hysteresis_margin() -> f32 {
+    0.12
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,6 +671,18 @@ impl Default for Config {
                 probe_timeout_ms: default_probe_timeout_ms(),
                 mdns: false,
                 manual_peers: Vec::new(),
+                multicast: true,
+                multicast_v4_addr: default_multicast_v4_addr(),
+                multicast_v6_addr: default_multicast_v6_addr(),
+                ipv6: true,
+                allowed_interfaces: Vec::new(),
+                allowed_subnets: Vec::new(),
+                allow_non_private: false,
+                max_packets_per_sec_per_ip: default_max_packets_per_sec(),
+                link_probe_interval_secs: default_link_probe_interval_secs(),
+                route_switch_cooldown_secs: default_route_switch_cooldown_secs(),
+                route_hysteresis_margin: default_route_hysteresis_margin(),
+                enable_arp_awareness: false,
             },
             scheduling: SchedulingConfig {
                 profile: SchedulingProfile::Balanced,
@@ -664,12 +733,32 @@ impl Config {
         cfg.auth.admin_api_key = Some(random_api_key());
         let text = toml::to_string_pretty(&cfg)
             .context("serializing default config")?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context("creating config directory")?;
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                fs::create_dir_all(parent).context("creating config directory")?;
+                parent.to_path_buf()
+            }
+            _ => PathBuf::from("."),
+        };
+        let file_name = path
+            .file_name()
+            .unwrap_or(std::ffi::OsStr::new("lm-swarm.toml"));
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = directory.join(tmp_name);
+        let wrote = (|| -> Result<()> {
+            let mut file = create_private_file(&tmp)?;
+            std::io::Write::write_all(&mut file, text.as_bytes()).context("writing config file")?;
+            file.sync_all().context("flushing config file")?;
+            drop(file);
+            fs::rename(&tmp, path).context("replacing config file")?;
+            Ok(())
+        })();
+        if wrote.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::write(path, text).context("writing config file")?;
-        restrict_config_file(path)?;
-        Ok(())
+        wrote
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -696,6 +785,41 @@ impl Config {
         }
         for peer in &self.discovery.manual_peers {
             parse_manual_peer(peer).with_context(|| format!("discovery.manual_peers entry '{peer}'"))?;
+        }
+        if self.discovery.multicast {
+            let v4: std::net::Ipv4Addr = self
+                .discovery
+                .multicast_v4_addr
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid discovery.multicast_v4_addr '{}'", self.discovery.multicast_v4_addr))?;
+            if !v4.is_multicast() {
+                anyhow::bail!("discovery.multicast_v4_addr '{}' is not a multicast IPv4 address", v4);
+            }
+            if self.discovery.ipv6 {
+                let v6: std::net::Ipv6Addr = self
+                    .discovery
+                    .multicast_v6_addr
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid discovery.multicast_v6_addr '{}'", self.discovery.multicast_v6_addr))?;
+                if !v6.is_multicast() {
+                    anyhow::bail!("discovery.multicast_v6_addr '{}' is not a multicast IPv6 address", v6);
+                }
+            }
+        }
+        for cidr in &self.discovery.allowed_subnets {
+            let trimmed = cidr.trim();
+            if !trimmed.is_empty() {
+                crate::discovery::interfaces::parse_cidr(trimmed)
+                    .with_context(|| format!("discovery.allowed_subnets entry '{trimmed}'"))?;
+            }
+        }
+        if !(0.0..=0.5).contains(&self.discovery.route_hysteresis_margin) {
+            anyhow::bail!("discovery.route_hysteresis_margin must be between 0.0 and 0.5");
+        }
+        if self.discovery.link_probe_interval_secs == 0 {
+            anyhow::bail!("discovery.link_probe_interval_secs must be > 0");
         }
         validate_tls(self.gateway.tls_cert.as_deref(), self.gateway.tls_key.as_deref())?;
         let tls_on = self
@@ -755,6 +879,32 @@ fn random_api_key() -> String {
     hex::encode(bytes)
 }
 
+/// Creates an empty file that is owner-readable before any key material is written.
+fn create_private_file(path: &Path) -> Result<fs::File> {
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        return OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("creating private config {}", path.display()));
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("creating private config {}", path.display()))?;
+        restrict_config_file(path)?;
+        Ok(file)
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
 fn restrict_config_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -773,7 +923,7 @@ fn restrict_config_file(path: &Path) -> Result<()> {
                 file.as_str(),
                 "/inheritance:r",
                 "/grant:r",
-                &format!("{user}:(R,W)"),
+                &format!("{user}:(M)"),
                 "/grant:r",
                 "SYSTEM:(R)",
                 "/grant:r",
@@ -866,6 +1016,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "lm-swarm.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "left {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_is_private_before_the_keys_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.toml");
+        let file = create_private_file(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 
     #[test]
@@ -907,6 +1074,27 @@ telemetry_interval_ms = 1000
         assert_eq!(cfg.orchestrator.mode, OrchestratorMode::Automatic);
         assert!(!cfg.orchestrator.multi_gpu_backend);
         assert_eq!(cfg.tools.ollama_base, "http://127.0.0.1:11434");
+        assert!(cfg.discovery.multicast);
+        assert_eq!(cfg.discovery.multicast_v4_addr, "239.255.91.1");
+        assert_eq!(cfg.discovery.multicast_v6_addr, "ff02::9101");
+        assert!(cfg.discovery.ipv6);
+        assert_eq!(cfg.discovery.link_probe_interval_secs, 60);
+        assert_eq!(cfg.discovery.route_switch_cooldown_secs, 15);
+    }
+
+    #[test]
+    fn discovery_validation_checks_multicast_and_subnets() {
+        let mut cfg = Config::default();
+        cfg.auth.enabled = false;
+        cfg.discovery.multicast_v4_addr = "192.168.1.1".into();
+        assert!(cfg.validate().is_err());
+        cfg.discovery.multicast_v4_addr = "239.255.91.1".into();
+        cfg.discovery.allowed_subnets = vec!["bad-cidr".into()];
+        assert!(cfg.validate().is_err());
+        cfg.discovery.allowed_subnets = vec!["10.0.0.0/8".into(), "fd00::/8".into()];
+        assert!(cfg.validate().is_ok());
+        cfg.discovery.route_hysteresis_margin = 0.9;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

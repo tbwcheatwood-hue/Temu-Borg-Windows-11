@@ -2,8 +2,10 @@
 //!
 //! Each WebSocket connection spawns one shell session inside a real PTY, so
 //! interactive shells, line editing, and output streaming work as they would
-//! in a local terminal. Sessions are gated by the admin key and run inside
-//! the IDE workspace sandbox.
+//! in a local terminal. Sessions are gated by the admin key. The shell uses
+//! the same confinement as tool commands: bubblewrap when it is installed,
+//! and the host only when `tools.allow_host_shell` is set. The daemon
+//! environment is not passed through.
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -12,16 +14,21 @@ use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::future::Future;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::data::gateway::{api_error, GatewayState};
 use crate::data::orchestrate::origin_allowed;
+use crate::tools::sandbox::{self, SandboxPolicy};
 
 pub fn router() -> axum::Router<GatewayState> {
     axum::Router::new().route("/api/terminal", axum::routing::get(terminal_ws))
@@ -33,7 +40,12 @@ enum ClientMessage {
     #[serde(rename = "input")]
     Input { text: String },
     #[serde(rename = "resize")]
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        #[cfg_attr(not(unix), allow(dead_code))]
+        cols: u16,
+        #[cfg_attr(not(unix), allow(dead_code))]
+        rows: u16,
+    },
     #[serde(rename = "kill")]
     Kill,
 }
@@ -49,6 +61,7 @@ enum ServerMessage {
     Error { message: String },
 }
 
+#[cfg(unix)]
 async fn terminal_ws(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -63,13 +76,17 @@ async fn terminal_ws(
         return api_error(StatusCode::FORBIDDEN, "websocket origin is not local");
     }
     let auth = Arc::clone(&state.auth);
-    let workspace = state.ide_workspace.clone();
+    let mut policy = state.tools.sandbox_policy();
+    policy.root = state.ide_workspace.clone();
     ws.on_upgrade(move |socket| async move {
         let mut socket = socket;
         if auth.enabled {
-            let key = match socket.recv().await {
+            let key = match recv_within(ADMIN_KEY_WAIT, socket.recv()).await {
                 Some(Ok(Message::Text(text))) => parse_admin_key(&text),
-                _ => return,
+                _ => {
+                    let _ = socket.close().await;
+                    return;
+                }
             };
             match key {
                 Some(key) if auth.check_admin_key(Some(key.as_str())) => {}
@@ -83,7 +100,7 @@ async fn terminal_ws(
 
         let (mut sink, mut stream) = socket.split();
 
-        let (master, mut child) = match spawn_session(&workspace) {
+        let (master, mut child) = match spawn_session(&policy) {
             Ok(session) => session,
             Err(e) => {
                 let _ = sink.send(Message::Text(utf8(&format!("failed to start terminal: {e}")))).await;
@@ -91,10 +108,12 @@ async fn terminal_ws(
                 return;
             }
         };
+        // The shell called setsid, so this pid is the process group to signal.
+        let session_pid = child.id();
 
         let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let exit_watcher = exit_code.clone();
-        std::thread::spawn(move || {
+        let waiter = std::thread::spawn(move || {
             if let Ok(status) = child.wait() {
                 *exit_watcher.lock().unwrap() = status.code();
             }
@@ -109,6 +128,10 @@ async fn terminal_ws(
                 )
             },
             _ => {
+                // The reader never starts, so nothing else will close the slave.
+                end_session(session_pid);
+                let _ = waiter.join();
+                drop(master);
                 let _ = sink
                     .send(Message::Text(utf8(json_error("failed to allocate terminal descriptors"))))
                     .await;
@@ -160,7 +183,10 @@ async fn terminal_ws(
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return,
+                    Err(_) => {
+                        let _ = tx.blocking_send(Vec::new());
+                        return;
+                    }
                 }
             }
         });
@@ -216,11 +242,48 @@ async fn terminal_ws(
             }
         };
 
-        let _ = tokio::join!(send_task, recv_task);
+        // Drain PTY output while the client is connected. After the client
+        // leaves, kill the session before joining the reader: the reader
+        // blocks on its own copy of the master, and the shell holds the
+        // slave open until the process group dies.
+        let send_handle = tokio::spawn(send_task);
+        recv_task.await;
+        end_session(session_pid);
+        drop(master);
         drop(input_tx);
         let _ = writer.join();
         let _ = reader.join();
+        let _ = send_handle.await;
+        let _ = waiter.join();
     })
+}
+
+/// Stop the shell spawned by `spawn_session`.
+///
+/// Closing the original master does not unblock a reader that duplicated it,
+/// and dropping `std::process::Child` does not kill or reap the process.
+#[cfg(unix)]
+fn end_session(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let raw = pid as libc::pid_t;
+    unsafe {
+        if libc::kill(-raw, libc::SIGKILL) != 0 {
+            let _ = libc::kill(raw, libc::SIGKILL);
+        }
+    }
+}
+
+const ADMIN_KEY_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits for the first websocket frame and gives up at `wait`. A client that
+/// never sends the admin key must not hold the upgrade task open.
+async fn recv_within<T>(wait: Duration, recv: impl Future<Output = Option<T>>) -> Option<T> {
+    match tokio::time::timeout(wait, recv).await {
+        Ok(value) => value,
+        Err(_) => None,
+    }
 }
 
 fn parse_admin_key(text: &str) -> Option<String> {
@@ -237,22 +300,26 @@ fn utf8(s: impl AsRef<str>) -> axum::extract::ws::Utf8Bytes {
     axum::extract::ws::Utf8Bytes::from(s.as_ref().to_string())
 }
 
-fn spawn_session(workspace: &PathBuf) -> Result<(OwnedFd, std::process::Child), String> {
+#[cfg(unix)]
+fn spawn_session(policy: &SandboxPolicy) -> Result<(OwnedFd, std::process::Child), String> {
+    let shell = sandbox::prepare_interactive_shell(policy)?;
     let pty = nix::pty::openpty(None::<&nix::pty::Winsize>, None::<&nix::sys::termios::Termios>)
         .map_err(|e| format!("opening pty: {e}"))?;
     let (master, slave) = (pty.master, pty.slave);
     let slave_fd = slave.as_raw_fd();
-    let shell = shell_command();
     let stdin = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
     let stdout = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
     let stderr = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
-    let mut cmd = Command::new(&shell);
-    cmd.current_dir(workspace)
-        .env("TERM", "xterm-256color")
-        .env("HOME", workspace)
+    let mut cmd = Command::new(&shell.program);
+    cmd.args(&shell.args)
+        .env_clear()
+        .current_dir(&policy.root)
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
+    for (key, value) in &shell.env {
+        cmd.env(key, value);
+    }
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setsid();
@@ -265,6 +332,7 @@ fn spawn_session(workspace: &PathBuf) -> Result<(OwnedFd, std::process::Child), 
     Ok((master, child))
 }
 
+#[cfg(unix)]
 fn dup_fd(fd: RawFd) -> Result<RawFd, String> {
     let dup = unsafe { libc::dup(fd) };
     if dup < 0 {
@@ -273,17 +341,7 @@ fn dup_fd(fd: RawFd) -> Result<RawFd, String> {
     Ok(dup)
 }
 
-fn shell_command() -> String {
-    #[cfg(windows)]
-    {
-        "cmd.exe".to_string()
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string())
-    }
-}
-
+#[cfg(unix)]
 fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
     unsafe {
         let ws = libc::winsize {
@@ -298,5 +356,306 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminal_ws(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<GatewayState>,
+    _query: Query<HashMap<String, String>>,
+) -> Response {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
+    if !origin_allowed(origin, host) {
+        return api_error(StatusCode::FORBIDDEN, "websocket origin is not local");
+    }
+    let auth = Arc::clone(&state.auth);
+    let mut policy = state.tools.sandbox_policy();
+    policy.root = state.ide_workspace.clone();
+    ws.on_upgrade(move |socket| async move {
+        let mut socket = socket;
+        if auth.enabled {
+            let key = match recv_within(ADMIN_KEY_WAIT, socket.recv()).await {
+                Some(Ok(Message::Text(text))) => parse_admin_key(&text),
+                _ => {
+                    let _ = socket.close().await;
+                    return;
+                }
+            };
+            match key {
+                Some(key) if auth.check_admin_key(Some(key.as_str())) => {}
+                _ => {
+                    let _ = socket
+                        .send(Message::Text(utf8(json_error("invalid or missing admin key"))))
+                        .await;
+                    let _ = socket.close().await;
+                    return;
+                }
+            }
+        }
+
+        let (mut sink, mut stream) = socket.split();
+        let mut child = match spawn_piped_session(&policy) {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = sink
+                    .send(Message::Text(utf8(&format!("failed to start terminal: {e}"))))
+                    .await;
+                let _ = sink.close().await;
+                return;
+            }
+        };
+
+        let session_pid = child.id();
+        let child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Option<i32>>();
+        let waiter = std::thread::spawn(move || {
+            let code = child.wait().ok().and_then(|status| status.code());
+            let _ = exit_tx.send(code);
+        });
+
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(256);
+
+        let writer = std::thread::spawn(move || {
+            let Some(mut stdin) = child_stdin else {
+                return;
+            };
+            while let Some(bytes) = input_rx.blocking_recv() {
+                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                    return;
+                }
+            }
+        });
+
+        let stdout_tx = output_tx.clone();
+        let stdout_reader = std::thread::spawn(move || {
+            if let Some(stdout) = child_stdout {
+                forward_pipe(stdout, stdout_tx);
+            }
+        });
+
+        let stderr_tx = output_tx;
+        let stderr_reader = std::thread::spawn(move || {
+            if let Some(stderr) = child_stderr {
+                forward_pipe(stderr, stderr_tx);
+            }
+        });
+
+        let send_task = async move {
+            while let Some(bytes) = output_rx.recv().await {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                if sink
+                    .send(Message::Text(utf8(
+                        &serde_json::to_string(&ServerMessage::Output { text }).unwrap(),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let code = tokio::time::timeout(Duration::from_secs(1), exit_rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            let _ = sink
+                .send(Message::Text(utf8(
+                    &serde_json::to_string(&ServerMessage::Exit { code }).unwrap(),
+                )))
+                .await;
+            let _ = sink.close().await;
+        };
+
+        let recv_input = input_tx.clone();
+        let recv_task = async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                match msg {
+                    Message::Text(text) => {
+                        if let Ok(client) = serde_json::from_str::<ClientMessage>(&text) {
+                            match client {
+                                ClientMessage::Input { text } => {
+                                    if recv_input.send(text.into_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                ClientMessage::Resize { .. } => {}
+                                ClientMessage::Kill => break,
+                            }
+                        }
+                    }
+                    Message::Binary(bytes) => {
+                        if recv_input.send(bytes.as_ref().to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        };
+
+        let send_handle = tokio::spawn(send_task);
+        recv_task.await;
+        end_piped_session(session_pid);
+        drop(input_tx);
+        let _ = writer.join();
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        let _ = send_handle.await;
+        let _ = waiter.join();
+    })
+}
+
+#[cfg(not(unix))]
+fn spawn_piped_session(policy: &SandboxPolicy) -> Result<std::process::Child, String> {
+    let shell = sandbox::prepare_interactive_shell(policy)?;
+    let mut cmd = Command::new(&shell.program);
+    cmd.args(&shell.args)
+        .env_clear()
+        .current_dir(&policy.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &shell.env {
+        cmd.env(key, value);
+    }
+    cmd.spawn().map_err(|e| format!("spawning shell: {e}"))
+}
+
+#[cfg(not(unix))]
+fn forward_pipe(mut pipe: impl Read, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn end_piped_session(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::io::Read;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn join_within<T: Send + 'static>(handle: std::thread::JoinHandle<T>, timeout: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(timeout).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_missing_admin_key_stops_waiting_at_the_deadline() {
+        assert_eq!(ADMIN_KEY_WAIT, Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        let pending = std::future::pending::<Option<()>>();
+        let got = recv_within(Duration::from_millis(50), pending).await;
+        assert!(got.is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_kills_the_shell_while_a_reader_still_holds_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let (master, mut child) = spawn_session(&host_shell_policy(dir.path())).unwrap();
+        let pid = child.id();
+        let reader_fd = dup_fd(master.as_raw_fd()).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut file = unsafe { std::fs::File::from_raw_fd(reader_fd) };
+            let mut buf = [0u8; 64];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let waiter = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(process_alive(pid), "shell exited before disconnect");
+        // Keep `master` open. The reader has the other copy, so dropping the
+        // original descriptor would not be what unblocks it.
+        end_session(pid);
+        assert!(join_within(reader, Duration::from_secs(2)), "reader still blocked after disconnect");
+        assert!(join_within(waiter, Duration::from_secs(2)), "shell was not reaped");
+        assert!(!process_alive(pid), "shell still running");
+        drop(master);
+    }
+
+    fn host_shell_policy(root: &std::path::Path) -> SandboxPolicy {
+        SandboxPolicy {
+            root: root.to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(5),
+            max_output: 1024,
+            max_write: 1024,
+            bwrap: false,
+            allow_host_shell: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_shell_does_not_inherit_the_daemon_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| "CARGO_MANIFEST_DIR".into());
+        let refused = SandboxPolicy { bwrap: false, allow_host_shell: false, ..host_shell_policy(dir.path()) };
+        let err = spawn_session(&refused).unwrap_err();
+        assert!(err.contains("host shell is disabled"), "{err}");
+        let (master, mut child) = spawn_session(&host_shell_policy(dir.path())).unwrap();
+        let pid = child.id();
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&environ);
+        end_session(pid);
+        let _ = child.wait();
+        drop(master);
+        assert!(!text.contains(&marker), "{text}");
+        assert!(text.contains("HOME="), "{text}");
     }
 }

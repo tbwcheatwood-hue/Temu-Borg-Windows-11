@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
+import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   ApiError,
   agentCompletion,
@@ -24,7 +25,6 @@ import {
   setApiKey,
   setSchedulingProfile,
   setTrust,
-  telemetryUrl,
   type AgentEvent,
   type ModelInfo,
   type NodeInfo,
@@ -66,10 +66,15 @@ function formatFan(rpm: number | null | undefined, percent: number | null | unde
 export { formatFan };
 function formatGb(bytes: number | null | undefined): string {
   if (bytes == null || Number.isNaN(bytes)) return "—";
-  const hundredths = Math.ceil((bytes * 100) / 1024 ** 3);
+  const hundredths = Math.round((bytes * 100) / 1024 ** 3);
   return `${(hundredths / 100).toFixed(2)}gb`;
 }
 export { formatGb };
+function vramPercent(used: number | null | undefined, total: number | null | undefined): string {
+  if (used == null || total == null || total === 0 || Number.isNaN(used) || Number.isNaN(total)) return "—";
+  return `${Math.round((used / total) * 100)}%`;
+}
+export { vramPercent };
 function thermalFromSample(frame: TelemetrySample): Thermal | null {
   const hw = frame.hardware;
   if (!hw) return null;
@@ -255,25 +260,20 @@ export function AssistantPanel() {
     void refreshModels();
     const healthTimer = setInterval(poll, 2_000);
     const modelTimer = setInterval(refreshModels, 5_000);
-    const ws = new WebSocket(telemetryUrl());
-    ws.onopen = () => {
-      const key = getApiKey();
-      if (key) ws.send(JSON.stringify({ api_key: key }));
-    };
-    ws.onmessage = (event) => {
-      try {
-        applyTelemetry(JSON.parse(event.data));
-      } catch {
-        // ignore a malformed sample
-      }
-    };
     return () => {
       cancelled = true;
       clearInterval(healthTimer);
       clearInterval(modelTimer);
-      ws.close();
     };
-  }, [refreshModels, apiKey, applyTelemetry]);
+  }, [refreshModels]);
+
+  useTelemetrySocket((raw) => {
+    try {
+      applyTelemetry(JSON.parse(raw));
+    } catch {
+      // ignore a malformed sample
+    }
+  }, apiKey);
 
   useEffect(() => {
     if (backend !== "ollama") return;
